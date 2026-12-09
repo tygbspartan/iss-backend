@@ -43,7 +43,7 @@ export const buildInquiryEmail = (inquiry: ContactInquiry) => {
   const subject = oneLine(`New inquiry: ${inquiry.name} — ${inquiry.eventType}`).slice(0, 200);
 
   const text = [
-    "New inquiry from the ISS Nepal website",
+    "New inquiry from the ISS Soundz Nepal website",
     "",
     `Name:           ${inquiry.name}`,
     `Company:        ${inquiry.company}`,
@@ -65,7 +65,7 @@ export const buildInquiryEmail = (inquiry: ContactInquiry) => {
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;">
       <tr>
         <td style="background:#111111;padding:22px 28px;">
-          <div style="font-size:12px;letter-spacing:2px;color:#9ca3af;text-transform:uppercase;">ISS Nepal · Contact Us</div>
+          <div style="font-size:12px;letter-spacing:2px;color:#9ca3af;text-transform:uppercase;">ISS Soundz Nepal · Contact Us</div>
           <div style="margin-top:6px;font-size:22px;font-weight:bold;color:#ffffff;">New inquiry</div>
         </td>
       </tr>

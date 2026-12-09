@@ -152,8 +152,8 @@ export const updateDepartmentSchema = z.object(departmentFields).partial();
 
 // ── Blogs ───────────────────────────────────────────────────────────────────
 // Required: title, excerpt (description), content (Markdown), cover image.
-// Optional: author (default "ISS Nepal") and read time in minutes (default 5).
-export const DEFAULT_BLOG_AUTHOR = "ISS Nepal";
+// Optional: author (default "ISS Soundz Nepal") and read time in minutes (default 5).
+export const DEFAULT_BLOG_AUTHOR = "ISS Soundz Nepal";
 export const DEFAULT_BLOG_READ_TIME = 5;
 
 const blogFields = {
