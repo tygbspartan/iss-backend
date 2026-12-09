@@ -13,6 +13,8 @@
     "prestart": "prisma migrate deploy",
     "migrate:dev": "prisma migrate dev",
     "migrate:deploy": "prisma migrate deploy",
+    "seed": "npm run seed:services && npm run seed:projects && npm run seed:team",
+    "seed:dev": "npm run seed:services:dev && npm run seed:projects:dev && npm run seed:team:dev",
     "seed:services": "node dist/scripts/seed-services.js",
     "seed:services:dev": "ts-node src/scripts/seed-services.ts",
     "seed:projects": "node dist/scripts/seed-projects.js",
