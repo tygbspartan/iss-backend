@@ -5,7 +5,16 @@ import { EmailService } from "./email.service";
 
 // The website's Instagram feed, and the upkeep of the access token behind it.
 //
-// Instagram access tokens last 60 days, but one that is at least a day old and
+// Two kinds of token work, told apart by their prefix:
+//   • Facebook Page token ("EAA…"), from the Facebook Page linked to the
+//     Instagram business account (Graph API Explorer → long-lived user token →
+//     /me/accounts). It never expires, so there is nothing to renew: posts are
+//     read through graph.facebook.com, and the Instagram account's id is looked
+//     up from the token. If Facebook ever rejects it (password change, the
+//     person who made it losing admin rights on the Page), the team is emailed.
+//   • Instagram Login token ("IG…"), which needs the upkeep described below.
+//
+// Instagram Login tokens last 60 days, but one that is at least a day old and
 // not yet expired can be renewed for a fresh 60 days. So the token is kept in
 // the database and renewed long before it runs out:
 //   • every REFRESH_AFTER_DAYS (7) — leaving ~53 days of slack for retries;
@@ -20,6 +29,11 @@ import { EmailService } from "./email.service";
 
 const API = "https://graph.instagram.com";
 const API_VERSION = "v25.0";
+const FB_API = "https://graph.facebook.com";
+const FB_API_VERSION = "v27.0";
+
+/** A Facebook Page token ("EAA…") rather than an Instagram Login token ("IG…"). */
+const isPageToken = (token: string): boolean => token.startsWith("EAA");
 const TOKEN_ROW_ID = 1; // the table only ever holds this one row
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -47,11 +61,13 @@ interface ApiMedia {
   caption?: string;
 }
 
+const NEVER = new Date("9999-12-31T00:00:00Z");
+
 const fingerprint = (token: string): string => createHash("sha256").update(token).digest("hex");
 
-/** GET a JSON document from the Instagram API. Throws with Instagram's own message on failure. */
-const apiGet = async <T>(path: string, params: Record<string, string>): Promise<T> => {
-  const res = await fetch(`${API}${path}?${new URLSearchParams(params)}`, {
+/** GET a JSON document from the Instagram (or Facebook) API. Throws with its own message on failure. */
+const apiGet = async <T>(path: string, params: Record<string, string>, base = API): Promise<T> => {
+  const res = await fetch(`${base}${path}?${new URLSearchParams(params)}`, {
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const body = (await res.json().catch(() => null)) as (T & { error?: { message?: string } }) | null;
@@ -82,12 +98,16 @@ const loadToken = async () => {
   const data = {
     accessToken: envToken,
     seedHash,
-    expiresAt: new Date(now + TOKEN_LIFETIME_DAYS * DAY_MS),
+    // A Page token never expires; the column still needs a date, so it gets a far-off one.
+    expiresAt: isPageToken(envToken) ? NEVER : new Date(now + TOKEN_LIFETIME_DAYS * DAY_MS),
     refreshedAt: new Date(now - (REFRESH_AFTER_DAYS - 1) * DAY_MS),
     lastError: null,
     lastAlertAt: null,
   };
-  console.log(`📸 Instagram: ${row ? "replacing stored token with the new one from .env" : "storing token from .env"}`);
+  console.log(
+    `📸 Instagram: ${row ? "replacing stored token with the new one from .env" : "storing token from .env"}` +
+      (isPageToken(envToken) ? " (Facebook Page token — never expires)" : "")
+  );
   return prisma.instagramToken.upsert({ where: { id: TOKEN_ROW_ID }, create: { id: TOKEN_ROW_ID, ...data }, update: data });
 };
 
@@ -118,6 +138,52 @@ const warnIfExpiringSoon = async (row: TokenRow, reason: string): Promise<void> 
       .replace(/</g, "&lt;")}</pre>`,
   });
   if (sent) await prisma.instagramToken.update({ where: { id: TOKEN_ROW_ID }, data: { lastAlertAt: new Date() } });
+};
+
+/**
+ * A Page token that Facebook rejects won't fix itself: tell the team by email
+ * (at most every few days). Other failures (Instagram briefly down) aren't
+ * reported — the last posts fetched keep showing meanwhile.
+ */
+const alertIfPageTokenRejected = async (row: TokenRow, reason: string): Promise<void> => {
+  if (!/access token|OAuth|session|permission/i.test(reason)) return;
+  if (row.lastAlertAt && Date.now() - row.lastAlertAt.getTime() < WARN_EVERY_DAYS * DAY_MS) return;
+
+  const text = [
+    "Facebook is rejecting the access token behind the website's Instagram feed, so the feed can't be updated.",
+    "",
+    `Reason reported by Facebook: ${reason}`,
+    "",
+    "This usually happens after the Facebook password of the person who made the token changes, or if they",
+    "are no longer an admin of the ISS soundz Facebook Page. Until it's fixed the site keeps showing the last",
+    "posts it fetched, and the Instagram section disappears after a restart.",
+    "To fix it: in the Graph API Explorer generate a new token, exchange it for a long-lived one, take the",
+    "Page's access_token from /me/accounts, put it in INSTAGRAM_ACCESS_TOKEN on the server, and restart the API.",
+  ].join("\n");
+  const sent = await EmailService.send({
+    to: config.contactNotifyEmail,
+    subject: "Action needed: website Instagram token rejected",
+    text,
+    html: `<pre style="font-family:Arial,Helvetica,sans-serif;font-size:15px;white-space:pre-wrap;">${text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")}</pre>`,
+  });
+  if (sent) await prisma.instagramToken.update({ where: { id: TOKEN_ROW_ID }, data: { lastAlertAt: new Date() } });
+};
+
+// The Instagram account behind a Page token, looked up once.
+let pageIgUser: { token: string; id: string } | null = null;
+const instagramIdForPage = async (token: string): Promise<string> => {
+  if (pageIgUser?.token === token) return pageIgUser.id;
+  const page = await apiGet<{ instagram_business_account?: { id: string } }>(
+    `/${FB_API_VERSION}/me`,
+    { fields: "instagram_business_account", access_token: token },
+    FB_API
+  );
+  const id = page.instagram_business_account?.id;
+  if (!id) throw new Error("This Facebook Page has no Instagram business account linked to it");
+  pageIgUser = { token, id };
+  return id;
 };
 
 /** Renew the stored token for another 60 days. Returns the updated row; throws if Instagram refuses. */
@@ -161,6 +227,7 @@ const currentToken = (): Promise<TokenRow | null> => {
     try {
       const row = await loadToken();
       if (!row) return null;
+      if (isPageToken(row.accessToken)) return row; // never expires: nothing to renew
       const due = Date.now() - row.refreshedAt.getTime() >= REFRESH_AFTER_DAYS * DAY_MS;
       if (!due) return row;
       return await renew(row).catch(() => row);
@@ -201,11 +268,18 @@ export const InstagramService = {
 
     try {
       // Ask for a few extra in case some have no usable picture.
-      const { data } = await apiGet<{ data: ApiMedia[] }>(`/${API_VERSION}/me/media`, {
+      const params = {
         fields: "id,media_type,media_url,thumbnail_url,permalink,caption",
         limit: String(limit + 4),
         access_token: row.accessToken,
-      });
+      };
+      const { data } = isPageToken(row.accessToken)
+        ? await apiGet<{ data: ApiMedia[] }>(
+            `/${FB_API_VERSION}/${await instagramIdForPage(row.accessToken)}/media`,
+            params,
+            FB_API
+          )
+        : await apiGet<{ data: ApiMedia[] }>(`/${API_VERSION}/me/media`, params);
       const posts = data
         .map((media) => ({
           id: media.id,
@@ -225,6 +299,7 @@ export const InstagramService = {
       await prisma.instagramToken
         .update({ where: { id: TOKEN_ROW_ID }, data: { lastError: reason.slice(0, 500) } })
         .catch(() => undefined);
+      if (isPageToken(row.accessToken)) await alertIfPageTokenRejected(row, reason).catch(() => undefined);
       if (postsCache) return postsCache.posts.slice(0, limit);
       throw error;
     }
@@ -234,8 +309,20 @@ export const InstagramService = {
   async getStatus() {
     const row = await currentToken();
     if (!row) return { configured: false as const };
+    if (isPageToken(row.accessToken)) {
+      return {
+        configured: true as const,
+        kind: "facebook-page" as const,
+        expiresAt: null, // never expires
+        daysLeft: null,
+        lastRenewedAt: null,
+        nextRenewalDue: null,
+        lastError: row.lastError,
+      };
+    }
     return {
       configured: true as const,
+      kind: "instagram-login" as const,
       expiresAt: row.expiresAt,
       daysLeft: Math.floor((row.expiresAt.getTime() - Date.now()) / DAY_MS),
       lastRenewedAt: row.refreshedAt,
@@ -248,7 +335,7 @@ export const InstagramService = {
   async renewNow() {
     const row = await loadToken();
     if (!row) return null;
-    await renew(row);
+    if (!isPageToken(row.accessToken)) await renew(row); // a Page token never needs renewing
     return this.getStatus();
   },
 };
